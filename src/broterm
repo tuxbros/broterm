@@ -1,0 +1,2591 @@
+#!/usr/bin/env python3
+"""BroTerm — Native GTK4 + libadwaita + VTE4 terminal for Debian and Xfce."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import html
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Sequence
+
+__version__ = "1.0.1"
+
+APP_ID = "org.tuxbros.BroTerm"
+APP_NAME = "BroTerm"
+
+CONFIG_DIR = Path.home() / ".config" / "broterm"
+DATA_DIR = Path.home() / ".local" / "share" / "broterm"
+SETTINGS_PATH = CONFIG_DIR / "settings.json"
+QUICK_ACTIONS_PATH = CONFIG_DIR / "commands.json"
+LAST_RUN_PATH = DATA_DIR / "last-run.json"
+HISTORY_PATH = DATA_DIR / "history"
+
+MAX_LAST_RUN_BYTES = 16 * 1024
+COLLAPSE_LINE_THRESHOLD = 20
+
+INTERACTIVE_COMMANDS = frozenset({
+    "sudo",
+    "su",
+    "pkexec",
+    "nano",
+    "vim",
+    "vi",
+    "nvim",
+    "emacs",
+    "htop",
+    "top",
+    "btop",
+    "less",
+    "more",
+    "man",
+    "ssh",
+    "sftp",
+    "mc",
+    "apt",
+    "apt-get",
+    "dpkg",
+    "passwd",
+    "tmux",
+    "screen",
+    "fzf",
+    "alsamixer",
+    "nmtui",
+    "ncdu",
+    "watch",
+})
+
+REDACT_PATTERNS = (
+    re.compile(r"\bpasswd\b", re.IGNORECASE),
+    re.compile(r"\b(?:password|passwd|passphrase|secret|token|api[_-]?key)\s*=", re.IGNORECASE),
+    re.compile(r"\b(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|XAI_API_KEY|GITHUB_TOKEN|GH_TOKEN|AWS_SECRET_ACCESS_KEY)\b"),
+    re.compile(r"\bAuthorization\s*:\s*\S+", re.IGNORECASE),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE),
+    re.compile(r"--(?:password|token|secret)\b", re.IGNORECASE),
+)
+
+URL_OR_PATH_RE = re.compile(
+    r"(?P<url>https?://[^\s<>'\"()\[\]]+)"
+    r"|(?P<path>(?:~|/)(?:[A-Za-z0-9._+@~-]+/)*[A-Za-z0-9._+@~-]+)"
+    r"|(?<![\w./~:-])(?P<rel>[\w+@-][\w.+@-]*(?:/[\w.+@-]+)*)"
+)
+MAX_REL_LINK_CHECKS = 2000
+
+VTE_URL_REGEX = r"https?://[-A-Za-z0-9+&@#/%?=~_|!:,.;]*[-A-Za-z0-9+&@#/%=~_|]"
+
+THEMES: dict[str, dict[str, Any]] = {
+    "dark": {
+        "name": "Dark Winter",
+        "short_label": "Dark Winter",
+        "icon": "weather-clear-night-symbolic",
+        "css_class": "theme-dark",
+        "vte_bg": "#14161e",
+        "vte_fg": "#e2e8f0",
+        "vte_cursor": "#38bdf8",
+        "vte_palette": [
+            "#1b1f2b", "#f87171", "#4ade80", "#fbbf24",
+            "#60a5fa", "#a78bfa", "#38bdf8", "#cbd5e1",
+            "#475569", "#fca5a5", "#86efac", "#fde68a",
+            "#93c5fd", "#c4b5fd", "#7dd3fc", "#f8fafc",
+        ],
+    },
+    "light": {
+        "name": "Bright Icy Winter",
+        "short_label": "Icy Winter",
+        "icon": "weather-clear-symbolic",
+        "css_class": "theme-light",
+        "vte_bg": "#f6faff",
+        "vte_fg": "#0f172a",
+        "vte_cursor": "#0284c7",
+        "vte_palette": [
+            "#1e293b", "#dc2626", "#16a34a", "#d97706",
+            "#0284c7", "#6d28d9", "#0891b2", "#475569",
+            "#64748b", "#ef4444", "#22c55e", "#f59e0b",
+            "#0369a1", "#7c3aed", "#0e7490", "#0f172a",
+        ],
+    },
+}
+
+
+@dataclass(frozen=True)
+class QuickAction:
+    """One user-configured Quick Action button from commands.json."""
+
+    label: str
+    command: str
+    mode: str = "cards"
+
+
+@dataclass
+class CardRunResult:
+    """Result of executing a command in a Command Cards tab."""
+
+    command: str
+    cwd_before: str
+    cwd_after: str
+    exit_code: int
+    elapsed_s: float
+    output: str
+    cancelled: bool = False
+
+
+def load_settings(path: Path = SETTINGS_PATH) -> dict[str, Any]:
+    """Load persisted user settings, falling back safely to defaults."""
+    defaults: dict[str, Any] = {"theme": "dark"}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            theme = raw.get("theme", "dark")
+            if theme in THEMES:
+                defaults["theme"] = theme
+    except (OSError, ValueError):
+        pass
+    return defaults
+
+
+def save_settings(settings: dict[str, Any], path: Path = SETTINGS_PATH) -> bool:
+    """Persist user settings to ~/.config/broterm/settings.json."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"theme": settings.get("theme", "dark")}
+        if payload["theme"] not in THEMES:
+            payload["theme"] = "dark"
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+        return True
+    except OSError:
+        return False
+
+
+def load_quick_actions(path: Path | None = None) -> list[QuickAction]:
+    """Read optional Quick Actions from ~/.config/broterm/commands.json."""
+    path = path if path is not None else QUICK_ACTIONS_PATH
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    actions: list[QuickAction] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label", "")).strip()
+        command = str(item.get("command", "")).strip()
+        mode = str(item.get("mode", "cards")).strip().lower()
+        if mode not in ("cards", "vte"):
+            mode = "cards"
+        if label and command:
+            actions.append(QuickAction(label=label, command=command, mode=mode))
+    return actions
+
+
+def should_redact_command(command: str) -> bool:
+    """Return True when a command appears to include passwords or secrets."""
+    if not command:
+        return False
+    return any(pat.search(command) for pat in REDACT_PATTERNS)
+
+
+def truncate_utf8(text: str, max_bytes: int = MAX_LAST_RUN_BYTES) -> str:
+    """Truncate text cleanly to at most max_bytes in UTF-8."""
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return text
+    suffix = "\n… [truncated]"
+    budget = max(0, max_bytes - len(suffix.encode("utf-8")))
+    return raw[:budget].decode("utf-8", errors="ignore") + suffix
+
+
+def write_last_run(
+    command: str,
+    cwd: str,
+    exit_code: int,
+    elapsed_s: float,
+    output: str,
+    path: Path = LAST_RUN_PATH,
+) -> dict[str, Any]:
+    """Write the Tux Bros assistant bridge JSON, redacting sensitive runs."""
+    redacted = should_redact_command(command)
+    payload: dict[str, Any] = {
+        "command": "[redacted]" if redacted else command,
+        "cwd": cwd,
+        "exit_code": int(exit_code),
+        "elapsed_s": round(float(elapsed_s), 3),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "output": "" if redacted else truncate_utf8(output, MAX_LAST_RUN_BYTES),
+        "redacted": redacted,
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+    return payload
+
+
+def _extract_segment_command(segment: str) -> str:
+    """Extract the executable name from a single shell pipeline/chain segment."""
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        tokens = segment.strip().split()
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in ("env", "command", "builtin", "nohup", "time", "nice"):
+            idx += 1
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=.*", tok):
+            idx += 1
+            continue
+        return os.path.basename(tok)
+    return ""
+
+
+def needs_live_terminal(command: str) -> bool:
+    """Return True if the command requires an interactive/full-screen VTE tab."""
+    stripped = (command or "").strip()
+    if not stripped:
+        return False
+    segments = re.split(r"\s*(?:&&|\|\||;|\|)\s*", stripped)
+    for seg in segments:
+        cmd_name = _extract_segment_command(seg)
+        if cmd_name in INTERACTIVE_COMMANDS:
+            return True
+    return False
+
+
+def decide_ctrl_c_action(has_selection: bool, shift_held: bool = False) -> str:
+    """Smart Ctrl+C decision: copy when text is selected (or Shift held), else interrupt."""
+    if has_selection or shift_held:
+        return "copy"
+    return "interrupt"
+
+
+def format_breadcrumbs(cwd: str, home: str | None = None) -> list[tuple[str, str]]:
+    """Build clickable (label, absolute_path) breadcrumb segments for cwd."""
+    home_dir = os.path.abspath(home if home is not None else os.path.expanduser("~"))
+    cur = os.path.abspath(cwd)
+    if cur == home_dir:
+        return [("Home", home_dir)]
+    if cur.startswith(home_dir.rstrip(os.sep) + os.sep):
+        rel = os.path.relpath(cur, home_dir)
+        parts = [p for p in rel.split(os.sep) if p and p != "."]
+        crumbs: list[tuple[str, str]] = [("Home", home_dir)]
+        acc = home_dir
+        for part in parts:
+            acc = os.path.join(acc, part)
+            crumbs.append((part, acc))
+        return crumbs
+
+    parts = [p for p in cur.split(os.sep) if p]
+    crumbs = [("/", "/")]
+    acc = ""
+    for part in parts:
+        acc = os.path.join("/", acc.lstrip("/"), part)
+        crumbs.append((part, acc))
+    return crumbs
+
+
+def format_short_cwd(cwd: str, home: str | None = None) -> str:
+    """Format cwd compactly with ~ for home directory."""
+    home_dir = os.path.abspath(home if home is not None else os.path.expanduser("~"))
+    cur = os.path.abspath(cwd)
+    if cur == home_dir:
+        return "~"
+    if cur.startswith(home_dir.rstrip(os.sep) + os.sep):
+        return "~/" + os.path.relpath(cur, home_dir)
+    return cur
+
+
+def get_quick_jump_folders(home: str | None = None, preview: bool = False) -> list[tuple[str, str]]:
+    """Return existing common quick-jump folders (Home, Stiahnuté, Obrázky, Plocha, /tmp)."""
+    home_dir = os.path.abspath(home if home is not None else os.path.expanduser("~"))
+    candidates = [
+        ("Home", home_dir),
+        ("Stiahnuté", os.path.join(home_dir, "Stiahnuté")),
+        ("Obrázky", os.path.join(home_dir, "Obrázky")),
+        ("Plocha", os.path.join(home_dir, "Plocha")),
+        ("/tmp", "/tmp"),
+    ]
+    if preview:
+        return [("Home", home_dir), ("Stiahnuté", os.path.join(home_dir, "Stiahnuté")), ("/tmp", "/tmp")]
+    return [(label, path) for label, path in candidates if os.path.isdir(path)]
+
+
+def complete_path(text: str, cwd: str) -> str:
+    """Complete the last path token in text relative to cwd."""
+    if not text:
+        return text
+    # Split off the last whitespace-delimited token
+    match = re.search(r"(\S+)$", text)
+    if not match:
+        return text
+    token = match.group(1)
+    prefix_text = text[: match.start(1)]
+
+    unquoted = token
+    if len(token) >= 2 and token[0] in ("'", '"') and token[-1] == token[0]:
+        unquoted = token[1:-1]
+    elif token and token[0] in ("'", '"'):
+        unquoted = token[1:]
+
+    expanded = os.path.expanduser(unquoted)
+    if os.path.isabs(expanded):
+        base_dir = os.path.dirname(expanded) or "/"
+        partial = os.path.basename(expanded)
+    else:
+        joined = os.path.join(cwd, expanded)
+        base_dir = os.path.dirname(joined) or cwd
+        partial = os.path.basename(expanded)
+
+    try:
+        entries = sorted(os.listdir(base_dir))
+    except OSError:
+        return text
+
+    matches = [e for e in entries if e.startswith(partial)]
+    if not matches:
+        return text
+
+    common = os.path.commonprefix(matches)
+    if not common:
+        return text
+
+    dir_part = os.path.dirname(unquoted)
+    if unquoted.startswith("~/"):
+        completed_rel = os.path.join(dir_part, common) if dir_part else common
+    elif unquoted.startswith("/"):
+        completed_rel = os.path.join(dir_part, common)
+    else:
+        completed_rel = os.path.join(dir_part, common) if dir_part else common
+
+    full_check = os.path.expanduser(completed_rel)
+    if not os.path.isabs(full_check):
+        full_check = os.path.join(cwd, full_check)
+    if len(matches) == 1 and os.path.isdir(full_check) and not completed_rel.endswith("/"):
+        completed_rel += "/"
+
+    if any(ch in completed_rel for ch in " \t'\"()&;"):
+        completed_tok = shlex.quote(completed_rel)
+    else:
+        completed_tok = completed_rel
+    return prefix_text + completed_tok
+
+
+def load_history(path: Path = HISTORY_PATH, limit: int = 500) -> list[str]:
+    """Load persisted command history."""
+    try:
+        lines = [ln.rstrip("\n") for ln in path.read_text(encoding="utf-8", errors="replace").splitlines()]
+        return [ln for ln in lines if ln.strip()][-limit:]
+    except OSError:
+        return []
+
+
+def append_history(command: str, path: Path = HISTORY_PATH) -> None:
+    """Append a non-secret command to persistent history."""
+    cmd = (command or "").strip()
+    if not cmd or should_redact_command(cmd):
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(cmd + "\n")
+    except OSError:
+        pass
+
+
+def get_git_branch(cwd: str) -> str:
+    """Return current git branch name for cwd, or empty string if not in a repo."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=0.35,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def run_card_command_sync(
+    command: str,
+    cwd: str,
+    prev_cwd: str | None = None,
+    on_proc: Callable[[subprocess.Popen[str]], None] | None = None,
+) -> CardRunResult:
+    """Run a bash command preserving cwd changes (cd, cd ~, cd -, quoted/chained)."""
+    start = time.monotonic()
+    effective_cwd = cwd if os.path.isdir(cwd) else os.path.expanduser("~")
+    pwd_fd, pwd_file = tempfile.mkstemp(prefix="broterm-pwd-", text=True)
+    os.close(pwd_fd)
+
+    env = os.environ.copy()
+    env["BROTERM_PWD_FILE"] = pwd_file
+    if prev_cwd and os.path.isdir(prev_cwd):
+        env["OLDPWD"] = prev_cwd
+    env.setdefault("TERM", "xterm-256color")
+
+    # EXIT trap captures final pwd even if the user command exits non-zero.
+    wrapped = (
+        'trap \'pwd -P > "$BROTERM_PWD_FILE"\' EXIT\n'
+        f"{command}\n"
+    )
+
+    cancelled = False
+    output = ""
+    exit_code = 0
+    try:
+        proc = subprocess.Popen(
+            ["/bin/bash", "-c", wrapped],
+            cwd=effective_cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            start_new_session=True,
+        )
+        if on_proc is not None:
+            on_proc(proc)
+        output, _ = proc.communicate()
+        exit_code = proc.returncode if proc.returncode is not None else 0
+        if exit_code in (-signal.SIGTERM, -signal.SIGINT, 143, 130):
+            cancelled = True
+    except OSError as exc:
+        output = f"Failed to execute command: {exc}\n"
+        exit_code = 127
+
+    new_cwd = effective_cwd
+    try:
+        recorded = Path(pwd_file).read_text(encoding="utf-8", errors="replace").strip()
+        if recorded and os.path.isdir(recorded):
+            new_cwd = recorded
+    except OSError:
+        pass
+    finally:
+        try:
+            os.unlink(pwd_file)
+        except OSError:
+            pass
+
+    elapsed_s = time.monotonic() - start
+    return CardRunResult(
+        command=command,
+        cwd_before=effective_cwd,
+        cwd_after=new_cwd,
+        exit_code=exit_code,
+        elapsed_s=elapsed_s,
+        output=output.rstrip("\n"),
+        cancelled=cancelled,
+    )
+
+
+BUILTIN_EXIT_RE = re.compile(r"^exit(?:\s+(-?\d+))?\s*$")
+
+
+def parse_builtin(command: str) -> tuple[str, int] | None:
+    """Detect Cards-mode built-ins: ('exit', code) or ('clear', 0); None otherwise."""
+    cmd = (command or "").strip()
+    if cmd == "clear":
+        return ("clear", 0)
+    m = BUILTIN_EXIT_RE.match(cmd)
+    if m:
+        return ("exit", int(m.group(1)) if m.group(1) else 0)
+    return None
+
+
+def make_pin_label(command: str, max_len: int = 22) -> str:
+    """Build a clean short Quick Action label from a command."""
+    cmd = " ".join((command or "").split())
+    if cmd.startswith("sudo "):
+        cmd = cmd[5:]
+    if len(cmd) <= max_len:
+        return cmd
+    return cmd[: max_len - 1].rstrip() + "…"
+
+
+def _read_actions_raw(path: Path) -> list[dict[str, Any]]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return [x for x in raw if isinstance(x, dict)]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def is_pinned(command: str, path: Path | None = None) -> bool:
+    """Return True when command is already a Quick Action."""
+    path = path if path is not None else QUICK_ACTIONS_PATH
+    cmd = (command or "").strip()
+    return any(str(x.get("command", "")).strip() == cmd for x in _read_actions_raw(path))
+
+
+def toggle_pinned_action(command: str, path: Path | None = None) -> bool:
+    """Pin/unpin command in commands.json. Returns True if now pinned."""
+    path = path if path is not None else QUICK_ACTIONS_PATH
+    cmd = (command or "").strip()
+    if not cmd:
+        return False
+    items = _read_actions_raw(path)
+    kept = [x for x in items if str(x.get("command", "")).strip() != cmd]
+    pinned = len(kept) == len(items)
+    if pinned:
+        kept.append({
+            "label": make_pin_label(cmd),
+            "command": cmd,
+            "mode": "vte" if needs_live_terminal(cmd) else "cards",
+        })
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(kept, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        return not pinned
+    return pinned
+
+
+def linkify_output_markup(text: str, cwd: str) -> str:
+    """Convert output text into Pango markup with clickable URLs and existing file paths."""
+    if not text:
+        return ""
+    out_parts: list[str] = []
+    pos = 0
+    rel_checks = 0
+    for match in URL_OR_PATH_RE.finditer(text):
+        start, end = match.span()
+        if start > pos:
+            out_parts.append(html.escape(text[pos:start]))
+        url = match.group("url")
+        path_tok = match.group("path")
+        rel_tok = match.group("rel")
+        if rel_tok is not None:
+            rel_tok = rel_tok.rstrip(".")
+            end = start + len(rel_tok)
+            linked = False
+            if rel_tok and rel_tok not in (".", "..") and rel_checks < MAX_REL_LINK_CHECKS:
+                rel_checks += 1
+                candidate = os.path.join(cwd, rel_tok)
+                try:
+                    exists = os.path.exists(candidate)
+                except (OSError, ValueError):
+                    exists = False
+                if exists:
+                    href = html.escape("file://" + os.path.abspath(candidate), quote=True)
+                    out_parts.append(f'<a href="{href}">{html.escape(rel_tok)}</a>')
+                    linked = True
+            if not linked:
+                out_parts.append(html.escape(rel_tok))
+            pos = end
+            continue
+        if url:
+            safe_href = html.escape(url, quote=True)
+            safe_label = html.escape(url)
+            out_parts.append(f'<a href="{safe_href}">{safe_label}</a>')
+        elif path_tok:
+            candidate = os.path.expanduser(path_tok)
+            if not os.path.isabs(candidate):
+                candidate = os.path.join(cwd, candidate)
+            if os.path.exists(candidate):
+                safe_href = html.escape("file://" + os.path.abspath(candidate), quote=True)
+                safe_label = html.escape(path_tok)
+                out_parts.append(f'<a href="{safe_href}">{safe_label}</a>')
+            else:
+                out_parts.append(html.escape(path_tok))
+        pos = end
+    if pos < len(text):
+        out_parts.append(html.escape(text[pos:]))
+    return "".join(out_parts)
+
+
+def get_preview_cards() -> list[CardRunResult]:
+    """Return realistic sample Command Cards for --preview mode."""
+    home = os.path.expanduser("~")
+    return [
+        CardRunResult(
+            command="uname -a",
+            cwd_before=home,
+            cwd_after=home,
+            exit_code=0,
+            elapsed_s=0.012,
+            output="Linux tux-pc 6.12.10-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.10-1 x86_64 GNU/Linux",
+        ),
+        CardRunResult(
+            command="ls -la /tmp",
+            cwd_before=home,
+            cwd_after=home,
+            exit_code=0,
+            elapsed_s=0.028,
+            output=(
+                "total 48\n"
+                "drwxrwxrwt 10 root root  4096 Dec 21 16:10 .\n"
+                "-rw-r--r--  1 user user 24516 Dec 21 15:12 /tmp/broupdate_1.0.0_all.deb\n"
+                "-rw-r--r--  1 user user 19492 Dec 20 18:06 /tmp/broauth_1.0.0_all.deb\n"
+                "Release notes: https://github.com/tuxbros"
+            ),
+        ),
+        CardRunResult(
+            command="cat /etc/broterm-missing.conf",
+            cwd_before=home,
+            cwd_after=home,
+            exit_code=1,
+            elapsed_s=0.009,
+            output="cat: /etc/broterm-missing.conf: No such file or directory",
+        ),
+    ]
+
+
+def get_preview_quick_actions() -> list[QuickAction]:
+    """Return sample Quick Actions shown in --preview mode."""
+    return [
+        QuickAction(label="System Update", command="sudo apt update && sudo apt upgrade", mode="vte"),
+        QuickAction(label="Disk Usage", command="df -h / /home", mode="cards"),
+        QuickAction(label="Failed Services", command="systemctl --failed", mode="cards"),
+    ]
+
+
+CUSTOM_CSS = """
+/* ── Dark Winter Theme ─────────────────────────────────────────── */
+window.theme-dark {
+    background-color: #14161e;
+    color: #f1f5f9;
+}
+
+window.theme-dark headerbar {
+    background-color: #1b1f2b;
+    color: #f1f5f9;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+    padding-top: 4px;
+    padding-bottom: 4px;
+}
+
+window.theme-dark tabbar .box {
+    background-color: #171a24;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+window.theme-dark tabbar tab {
+    background-color: transparent;
+    color: #94a3b8;
+    border-radius: 9px;
+    margin: 4px 3px;
+}
+
+window.theme-dark tabbar tab:selected {
+    background-color: #23293a;
+    color: #f8fafc;
+    box-shadow: inset 0 0 0 1px rgba(139, 92, 246, 0.45);
+}
+
+window.theme-dark .brand-title {
+    font-weight: 700;
+    font-size: 14px;
+    color: #f8fafc;
+}
+
+window.theme-dark .header-pill-btn {
+    background-color: rgba(139, 92, 246, 0.16);
+    color: #e2e8f0;
+    border: 1px solid rgba(139, 92, 246, 0.35);
+    border-radius: 999px;
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+window.theme-dark .header-pill-btn:hover {
+    background-color: rgba(139, 92, 246, 0.28);
+}
+
+window.theme-dark .header-icon-btn {
+    background-color: rgba(255, 255, 255, 0.06);
+    color: #e2e8f0;
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    border-radius: 10px;
+    padding: 4px 10px;
+    font-weight: 600;
+    font-size: 12px;
+}
+
+window.theme-dark .header-icon-btn:hover {
+    background-color: rgba(56, 189, 248, 0.18);
+    border-color: rgba(56, 189, 248, 0.40);
+}
+
+window.theme-dark .breadcrumb-bar {
+    background-color: #181c27;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.10);
+    padding: 7px 14px;
+}
+
+window.theme-dark .crumb-btn {
+    background-color: transparent;
+    color: #cbd5e1;
+    border-radius: 8px;
+    padding: 3px 8px;
+    font-size: 12.5px;
+    font-weight: 600;
+    min-height: 24px;
+}
+
+window.theme-dark .crumb-btn:hover {
+    background-color: rgba(56, 189, 248, 0.16);
+    color: #7dd3fc;
+}
+
+window.theme-dark .crumb-sep {
+    color: #64748b;
+    font-weight: 700;
+}
+
+window.theme-dark .jump-pill {
+    background-color: rgba(255, 255, 255, 0.05);
+    color: #94a3b8;
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+    min-height: 24px;
+}
+
+window.theme-dark .jump-pill:hover {
+    background-color: rgba(139, 92, 246, 0.22);
+    color: #f1f5f9;
+}
+
+window.theme-dark .quick-actions-bar {
+    background-color: #161923;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.10);
+    padding: 6px 14px;
+}
+
+window.theme-dark .quick-action-btn {
+    background-color: rgba(56, 189, 248, 0.12);
+    color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    border-radius: 999px;
+    padding: 3px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    min-height: 26px;
+}
+
+window.theme-dark .quick-action-btn:hover {
+    background-color: rgba(56, 189, 248, 0.24);
+}
+
+window.theme-dark .deck-scroll {
+    background-color: #14161e;
+}
+
+window.theme-dark .cmd-card {
+    background-color: #1b1f2b;
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    border-radius: 14px;
+    padding: 12px 14px;
+}
+
+window.theme-dark .cmd-card-error {
+    border-color: rgba(248, 113, 113, 0.36);
+}
+
+window.theme-dark .cmd-header-cmd {
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-size: 13px;
+    font-weight: 700;
+    color: #f8fafc;
+}
+
+window.theme-dark .cmd-prompt-glyph {
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-weight: 800;
+    color: #38bdf8;
+}
+
+window.theme-dark .cmd-output {
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-size: 12.5px;
+    color: #cbd5e1;
+    background-color: #12151d;
+    border-radius: 10px;
+    padding: 10px 12px;
+}
+
+window.theme-dark .cmd-elapsed {
+    color: #94a3b8;
+    font-size: 11.5px;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+}
+
+window.theme-dark .card-action-btn {
+    background-color: rgba(255, 255, 255, 0.06);
+    color: #cbd5e1;
+    border-radius: 8px;
+    padding: 3px 9px;
+    font-size: 11.5px;
+    font-weight: 600;
+    min-height: 24px;
+}
+
+window.theme-dark .card-action-btn:hover {
+    background-color: rgba(139, 92, 246, 0.28);
+    color: #ffffff;
+}
+
+window.theme-dark .pill-ok {
+    background-color: rgba(74, 222, 128, 0.16);
+    color: #4ade80;
+    border: 1px solid rgba(74, 222, 128, 0.32);
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11.5px;
+    font-weight: 700;
+}
+
+window.theme-dark .pill-err {
+    background-color: rgba(248, 113, 113, 0.16);
+    color: #f87171;
+    border: 1px solid rgba(248, 113, 113, 0.36);
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11.5px;
+    font-weight: 700;
+}
+
+window.theme-dark .pill-run {
+    background-color: rgba(56, 189, 248, 0.18);
+    color: #38bdf8;
+    border: 1px solid rgba(56, 189, 248, 0.38);
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11.5px;
+    font-weight: 700;
+}
+
+window.theme-dark .input-bar-wrap {
+    background-color: #181c27;
+    border-top: 1px solid rgba(148, 163, 184, 0.12);
+    padding: 10px 14px;
+}
+
+window.theme-dark .input-pill-box {
+    background-color: #12151d;
+    border: 1px solid rgba(139, 92, 246, 0.35);
+    border-radius: 12px;
+    padding: 4px 8px;
+}
+
+window.theme-dark .cwd-pill {
+    background-color: rgba(139, 92, 246, 0.22);
+    color: #c4b5fd;
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+window.theme-dark .cmd-entry,
+window.theme-dark .cmd-entry:focus-within {
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    color: #f8fafc;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-size: 13px;
+}
+
+window.theme-dark .input-pill-box:focus-within {
+    border-color: #8b5cf6;
+}
+
+window.theme-dark .run-btn {
+    background-color: #8b5cf6;
+    color: #ffffff;
+    border-radius: 9px;
+    padding: 5px 14px;
+    font-weight: 700;
+    font-size: 12.5px;
+}
+
+window.theme-dark .run-btn:hover {
+    background-color: #7c3aed;
+}
+
+window.theme-dark .cancel-btn {
+    background-color: rgba(248, 113, 113, 0.22);
+    color: #fca5a5;
+    border: 1px solid rgba(248, 113, 113, 0.45);
+    border-radius: 9px;
+    padding: 5px 12px;
+    font-weight: 700;
+    font-size: 12.5px;
+}
+
+window.theme-dark .status-strip {
+    background-color: #11131a;
+    border-top: 1px solid rgba(148, 163, 184, 0.10);
+    padding: 5px 14px;
+    font-size: 11.5px;
+    color: #94a3b8;
+}
+
+window.theme-dark .git-pill {
+    background-color: rgba(56, 189, 248, 0.14);
+    color: #7dd3fc;
+    border-radius: 999px;
+    padding: 1px 8px;
+    font-weight: 600;
+    font-size: 11px;
+}
+
+window.theme-dark .mode-pill {
+    background-color: rgba(139, 92, 246, 0.18);
+    color: #c4b5fd;
+    border-radius: 999px;
+    padding: 1px 8px;
+    font-weight: 600;
+    font-size: 11px;
+}
+
+window.theme-dark .empty-title {
+    font-size: 18px;
+    font-weight: 700;
+    color: #f1f5f9;
+}
+
+window.theme-dark .empty-sub {
+    font-size: 13px;
+    color: #94a3b8;
+}
+
+window.theme-dark .pin-on {
+    background-color: rgba(251, 191, 36, 0.16);
+    color: #fbbf24;
+}
+
+window.theme-light .pin-on {
+    background-color: rgba(217, 119, 6, 0.12);
+    color: #b45309;
+}
+
+/* ── Bright Icy Winter Theme ───────────────────────────────────── */
+window.theme-light {
+    background-color: #eef4fb;
+    color: #0f172a;
+}
+
+window.theme-light headerbar {
+    background-color: #ffffff;
+    color: #0f172a;
+    border-bottom: 1px solid rgba(15, 23, 42, 0.10);
+    padding-top: 4px;
+    padding-bottom: 4px;
+}
+
+window.theme-light tabbar .box {
+    background-color: #e4eef9;
+    border-bottom: 1px solid rgba(15, 23, 42, 0.10);
+}
+
+window.theme-light tabbar tab {
+    background-color: transparent;
+    color: #475569;
+    border-radius: 9px;
+    margin: 4px 3px;
+}
+
+window.theme-light tabbar tab:selected {
+    background-color: #ffffff;
+    color: #0f172a;
+    box-shadow: inset 0 0 0 1px rgba(2, 132, 199, 0.35);
+}
+
+window.theme-light .brand-title {
+    font-weight: 700;
+    font-size: 14px;
+    color: #0f172a;
+}
+
+window.theme-light .header-pill-btn {
+    background-color: rgba(2, 132, 199, 0.10);
+    color: #0369a1;
+    border: 1px solid rgba(2, 132, 199, 0.28);
+    border-radius: 999px;
+    padding: 4px 12px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+window.theme-light .header-pill-btn:hover {
+    background-color: rgba(2, 132, 199, 0.18);
+}
+
+window.theme-light .header-icon-btn {
+    background-color: #f1f6fc;
+    color: #0f172a;
+    border: 1px solid rgba(15, 23, 42, 0.12);
+    border-radius: 10px;
+    padding: 4px 10px;
+    font-weight: 600;
+    font-size: 12px;
+}
+
+window.theme-light .header-icon-btn:hover {
+    background-color: rgba(2, 132, 199, 0.14);
+    border-color: rgba(2, 132, 199, 0.38);
+}
+
+window.theme-light .breadcrumb-bar {
+    background-color: #f6faff;
+    border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+    padding: 7px 14px;
+}
+
+window.theme-light .crumb-btn {
+    background-color: transparent;
+    color: #1e293b;
+    border-radius: 8px;
+    padding: 3px 8px;
+    font-size: 12.5px;
+    font-weight: 600;
+    min-height: 24px;
+}
+
+window.theme-light .crumb-btn:hover {
+    background-color: rgba(2, 132, 199, 0.12);
+    color: #0284c7;
+}
+
+window.theme-light .crumb-sep {
+    color: #94a3b8;
+    font-weight: 700;
+}
+
+window.theme-light .jump-pill {
+    background-color: #ffffff;
+    color: #334155;
+    border: 1px solid rgba(15, 23, 42, 0.12);
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+    min-height: 24px;
+}
+
+window.theme-light .jump-pill:hover {
+    background-color: rgba(109, 40, 217, 0.10);
+    color: #6d28d9;
+}
+
+window.theme-light .quick-actions-bar {
+    background-color: #eaf2fb;
+    border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+    padding: 6px 14px;
+}
+
+window.theme-light .quick-action-btn {
+    background-color: #ffffff;
+    color: #0369a1;
+    border: 1px solid rgba(2, 132, 199, 0.30);
+    border-radius: 999px;
+    padding: 3px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    min-height: 26px;
+}
+
+window.theme-light .quick-action-btn:hover {
+    background-color: rgba(2, 132, 199, 0.12);
+}
+
+window.theme-light .deck-scroll {
+    background-color: #eef4fb;
+}
+
+window.theme-light .cmd-card {
+    background-color: #ffffff;
+    border: 1px solid rgba(15, 23, 42, 0.10);
+    border-radius: 14px;
+    padding: 12px 14px;
+}
+
+window.theme-light .cmd-card-error {
+    border-color: rgba(220, 38, 38, 0.35);
+}
+
+window.theme-light .cmd-header-cmd {
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-size: 13px;
+    font-weight: 700;
+    color: #0f172a;
+}
+
+window.theme-light .cmd-prompt-glyph {
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-weight: 800;
+    color: #0284c7;
+}
+
+window.theme-light .cmd-output {
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-size: 12.5px;
+    color: #1e293b;
+    background-color: #f3f7fc;
+    border: 1px solid rgba(15, 23, 42, 0.06);
+    border-radius: 10px;
+    padding: 10px 12px;
+}
+
+window.theme-light .cmd-elapsed {
+    color: #64748b;
+    font-size: 11.5px;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+}
+
+window.theme-light .card-action-btn {
+    background-color: #f1f5f9;
+    color: #334155;
+    border: 1px solid rgba(15, 23, 42, 0.08);
+    border-radius: 8px;
+    padding: 3px 9px;
+    font-size: 11.5px;
+    font-weight: 600;
+    min-height: 24px;
+}
+
+window.theme-light .card-action-btn:hover {
+    background-color: rgba(2, 132, 199, 0.14);
+    color: #0369a1;
+}
+
+window.theme-light .pill-ok {
+    background-color: rgba(22, 163, 74, 0.12);
+    color: #15803d;
+    border: 1px solid rgba(22, 163, 74, 0.30);
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11.5px;
+    font-weight: 700;
+}
+
+window.theme-light .pill-err {
+    background-color: rgba(220, 38, 38, 0.10);
+    color: #b91c1c;
+    border: 1px solid rgba(220, 38, 38, 0.30);
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11.5px;
+    font-weight: 700;
+}
+
+window.theme-light .pill-run {
+    background-color: rgba(2, 132, 199, 0.12);
+    color: #0369a1;
+    border: 1px solid rgba(2, 132, 199, 0.32);
+    border-radius: 999px;
+    padding: 2px 9px;
+    font-size: 11.5px;
+    font-weight: 700;
+}
+
+window.theme-light .input-bar-wrap {
+    background-color: #ffffff;
+    border-top: 1px solid rgba(15, 23, 42, 0.10);
+    padding: 10px 14px;
+}
+
+window.theme-light .input-pill-box {
+    background-color: #f3f7fc;
+    border: 1px solid rgba(2, 132, 199, 0.35);
+    border-radius: 12px;
+    padding: 4px 8px;
+}
+
+window.theme-light .cwd-pill {
+    background-color: rgba(109, 40, 217, 0.12);
+    color: #6d28d9;
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+window.theme-light .cmd-entry,
+window.theme-light .cmd-entry:focus-within {
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    color: #0f172a;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-size: 13px;
+}
+
+window.theme-light .input-pill-box:focus-within {
+    border-color: #0284c7;
+}
+
+window.theme-light .run-btn {
+    background-color: #0284c7;
+    color: #ffffff;
+    border-radius: 9px;
+    padding: 5px 14px;
+    font-weight: 700;
+    font-size: 12.5px;
+}
+
+window.theme-light .run-btn:hover {
+    background-color: #0369a1;
+}
+
+window.theme-light .cancel-btn {
+    background-color: rgba(220, 38, 38, 0.12);
+    color: #b91c1c;
+    border: 1px solid rgba(220, 38, 38, 0.35);
+    border-radius: 9px;
+    padding: 5px 12px;
+    font-weight: 700;
+    font-size: 12.5px;
+}
+
+window.theme-light .status-strip {
+    background-color: #e4eef9;
+    border-top: 1px solid rgba(15, 23, 42, 0.08);
+    padding: 5px 14px;
+    font-size: 11.5px;
+    color: #475569;
+}
+
+window.theme-light .git-pill {
+    background-color: rgba(2, 132, 199, 0.12);
+    color: #0369a1;
+    border-radius: 999px;
+    padding: 1px 8px;
+    font-weight: 600;
+    font-size: 11px;
+}
+
+window.theme-light .mode-pill {
+    background-color: rgba(109, 40, 217, 0.12);
+    color: #6d28d9;
+    border-radius: 999px;
+    padding: 1px 8px;
+    font-weight: 600;
+    font-size: 11px;
+}
+
+window.theme-light .empty-title {
+    font-size: 18px;
+    font-weight: 700;
+    color: #0f172a;
+}
+
+window.theme-light .empty-sub {
+    font-size: 13px;
+    color: #475569;
+}
+"""
+
+
+def create_app(
+    preview: bool = False,
+    theme_override: str | None = None,
+    screenshot_path: str | None = None,
+):
+    """Create and return the configured Adw.Application instance."""
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    gi.require_version("Vte", "3.91")
+    gi.require_version("Gsk", "4.0")
+    from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gsk, Gtk, Pango, Vte
+
+    def parse_rgba(hex_color: str) -> Gdk.RGBA:
+        rgba = Gdk.RGBA()
+        rgba.parse(hex_color)
+        return rgba
+
+    def open_target_safely(uri: str) -> None:
+        target = uri[7:] if uri.startswith("file://") else uri
+        try:
+            subprocess.Popen(
+                ["xdg-open", target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
+
+    class CommandCardWidget(Gtk.Box):
+        """One rounded interactive Command Card inside a Command Cards tab."""
+
+        def __init__(
+            self,
+            command: str,
+            cwd: str,
+            on_rerun: Callable[[str], None],
+            on_copy: Callable[[str], None],
+            initial_result: CardRunResult | None = None,
+            on_pin: Callable[[str], bool] | None = None,
+        ) -> None:
+            super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            self.add_css_class("cmd-card")
+            self.command = command
+            self.cwd = cwd
+            self._on_rerun = on_rerun
+            self._on_copy = on_copy
+            self._raw_output = ""
+            self._collapsed = False
+
+            # Header row
+            header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            header.set_valign(Gtk.Align.CENTER)
+
+            prompt_lbl = Gtk.Label(label="$")
+            prompt_lbl.add_css_class("cmd-prompt-glyph")
+            header.append(prompt_lbl)
+
+            cmd_lbl = Gtk.Label(label=command)
+            cmd_lbl.add_css_class("cmd-header-cmd")
+            cmd_lbl.set_xalign(0.0)
+            cmd_lbl.set_hexpand(True)
+            cmd_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            cmd_lbl.set_selectable(True)
+            header.append(cmd_lbl)
+
+            self.status_pill = Gtk.Label(label="Running…")
+            self.status_pill.add_css_class("pill-run")
+            header.append(self.status_pill)
+
+            self.elapsed_lbl = Gtk.Label(label="")
+            self.elapsed_lbl.add_css_class("cmd-elapsed")
+            header.append(self.elapsed_lbl)
+
+            self.copy_btn = Gtk.Button(label="Copy")
+            self.copy_btn.add_css_class("card-action-btn")
+            self.copy_btn.set_tooltip_text("Copy output to clipboard")
+            self.copy_btn.connect("clicked", self._handle_copy)
+            header.append(self.copy_btn)
+
+            self.rerun_btn = Gtk.Button(label="Rerun")
+            self.rerun_btn.add_css_class("card-action-btn")
+            self.rerun_btn.set_tooltip_text("Run this command again")
+            self.rerun_btn.connect("clicked", lambda _b: self._on_rerun(self.command))
+            header.append(self.rerun_btn)
+
+            self._on_pin = on_pin
+            self.pin_btn = Gtk.Button(label="☆ Pin")
+            self.pin_btn.add_css_class("card-action-btn")
+            self.pin_btn.set_tooltip_text("Pin to Quick Actions")
+            self.pin_btn.connect("clicked", self._handle_pin)
+            header.append(self.pin_btn)
+            self.set_pinned(is_pinned(command))
+
+            self.toggle_btn = Gtk.Button(label="Collapse")
+            self.toggle_btn.add_css_class("card-action-btn")
+            self.toggle_btn.connect("clicked", self._handle_toggle)
+            header.append(self.toggle_btn)
+
+            self.append(header)
+
+            # Output container (compact directly for short outputs; scrollable for >12 lines)
+            self.output_scroll = Gtk.ScrolledWindow()
+            self.output_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+            self.output_scroll.set_propagate_natural_height(True)
+            self.output_scroll.set_min_content_height(220)
+            self.output_scroll.set_max_content_height(340)
+            self.output_scroll.set_visible(False)
+
+            self.output_label = Gtk.Label(label="Running command…")
+            self.output_label.add_css_class("cmd-output")
+            self.output_label.set_xalign(0.0)
+            self.output_label.set_yalign(0.0)
+            self.output_label.set_wrap(True)
+            self.output_label.set_wrap_mode(Pango.WrapMode.CHAR)
+            self.output_label.set_selectable(True)
+            self.output_label.connect("activate-link", self._handle_activate_link)
+
+            self._uses_scroll = False
+            self.append(self.output_label)
+            self.append(self.output_scroll)
+
+            if initial_result is not None:
+                self.set_result(initial_result)
+
+        def set_result(self, result: CardRunResult) -> None:
+            self._raw_output = result.output
+            self.status_pill.remove_css_class("pill-run")
+            self.status_pill.remove_css_class("pill-ok")
+            self.status_pill.remove_css_class("pill-err")
+            if result.exit_code == 0:
+                self.status_pill.set_label("✓ 0")
+                self.status_pill.add_css_class("pill-ok")
+            else:
+                label = "✗ Stopped" if result.cancelled else f"✗ {result.exit_code}"
+                self.status_pill.set_label(label)
+                self.status_pill.add_css_class("pill-err")
+                self.add_css_class("cmd-card-error")
+
+            self.elapsed_lbl.set_label(f"{result.elapsed_s:.2f}s")
+
+            if result.output:
+                markup = linkify_output_markup(result.output, result.cwd_after)
+                self.output_label.set_markup(markup)
+                line_count = result.output.count("\n") + 1
+                if line_count > 12 and not self._uses_scroll:
+                    self.remove(self.output_label)
+                    self.output_scroll.set_child(self.output_label)
+                    self._uses_scroll = True
+                if self._uses_scroll:
+                    self.output_scroll.set_visible(True)
+                else:
+                    self.output_label.set_visible(True)
+                self.toggle_btn.set_visible(True)
+                if line_count > COLLAPSE_LINE_THRESHOLD:
+                    self.toggle_btn.set_label(f"Collapse ({line_count}L)")
+                else:
+                    self.toggle_btn.set_label("Collapse")
+            else:
+                self.output_label.set_text("(no output)")
+                self.output_label.set_visible(False)
+                self.output_scroll.set_visible(False)
+                self.toggle_btn.set_label("Expand")
+                self._collapsed = True
+
+        def set_pinned(self, pinned: bool) -> None:
+            self.pin_btn.set_label("★ Pinned" if pinned else "☆ Pin")
+            if pinned:
+                self.pin_btn.add_css_class("pin-on")
+            else:
+                self.pin_btn.remove_css_class("pin-on")
+
+        def _handle_pin(self, _btn: Gtk.Button) -> None:
+            if self._on_pin is not None:
+                self.set_pinned(self._on_pin(self.command))
+
+        def _handle_copy(self, _btn: Gtk.Button) -> None:
+            text = self._raw_output if self._raw_output else self.command
+            self._on_copy(text)
+
+        def _handle_toggle(self, _btn: Gtk.Button) -> None:
+            self._collapsed = not self._collapsed
+            target = self.output_scroll if self._uses_scroll else self.output_label
+            target.set_visible(not self._collapsed)
+            if self._collapsed:
+                lines = self._raw_output.count("\n") + 1 if self._raw_output else 0
+                suffix = f" ({lines}L)" if lines > COLLAPSE_LINE_THRESHOLD else ""
+                self.toggle_btn.set_label(f"Expand{suffix}")
+            else:
+                self.toggle_btn.set_label("Collapse")
+
+        def _handle_activate_link(self, _label: Gtk.Label, uri: str) -> bool:
+            open_target_safely(uri)
+            return True
+
+    class CommandCardsTab(Gtk.Box):
+        """Interactive Command Cards tab with breadcrumbs, Quick Actions, and persistent cwd."""
+
+        def __init__(self, window: BroTermWindow, initial_cwd: str, preview_mode: bool = False) -> None:
+            super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            self.window = window
+            self.preview_mode = preview_mode
+            self.cwd = os.path.abspath(initial_cwd if os.path.isdir(initial_cwd) else os.path.expanduser("~"))
+            self.prev_cwd = self.cwd
+            self.history: list[str] = load_history()
+            self.history_idx: int = len(self.history)
+            self.active_proc: subprocess.Popen[str] | None = None
+            self.last_exit_code: int | None = None
+
+            # 1. Breadcrumbs + quick-jump bar
+            self.crumb_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.crumb_bar.add_css_class("breadcrumb-bar")
+            self.crumb_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+            self.crumb_box.set_hexpand(True)
+            self.crumb_bar.append(self.crumb_box)
+
+            self.jump_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            self.crumb_bar.append(self.jump_box)
+            self.append(self.crumb_bar)
+
+            # 2. Optional Quick Actions bar
+            self.quick_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.quick_bar.add_css_class("quick-actions-bar")
+            self.append(self.quick_bar)
+            self._populate_quick_actions()
+
+            # 3. Scrollable Command Cards deck
+            self.deck_scroll = Gtk.ScrolledWindow()
+            self.deck_scroll.add_css_class("deck-scroll")
+            self.deck_scroll.set_vexpand(True)
+            self.deck_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+
+            self.deck_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            self.deck_box.set_margin_top(14)
+            self.deck_box.set_margin_bottom(14)
+            self.deck_box.set_margin_start(14)
+            self.deck_box.set_margin_end(14)
+            self.deck_scroll.set_child(self.deck_box)
+            self.append(self.deck_scroll)
+
+            self.empty_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            self.empty_box.set_valign(Gtk.Align.CENTER)
+            self.empty_box.set_halign(Gtk.Align.CENTER)
+            self.empty_box.set_vexpand(True)
+            empty_title = Gtk.Label(label="Ready for commands")
+            empty_title.add_css_class("empty-title")
+            empty_sub = Gtk.Label(
+                label="Type a command below, click a folder pill, or press Ctrl+Shift+T for a Live VTE4 tab."
+            )
+            empty_sub.add_css_class("empty-sub")
+            self.empty_box.append(empty_title)
+            self.empty_box.append(empty_sub)
+            self.deck_box.append(self.empty_box)
+
+            # 4. Modern bottom input bar
+            input_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            input_wrap.add_css_class("input-bar-wrap")
+
+            pill_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            pill_box.add_css_class("input-pill-box")
+            pill_box.set_hexpand(True)
+
+            self.cwd_pill = Gtk.Label(label=format_short_cwd(self.cwd) + " $")
+            self.cwd_pill.add_css_class("cwd-pill")
+            pill_box.append(self.cwd_pill)
+
+            self.entry = Gtk.Entry()
+            self.entry.add_css_class("cmd-entry")
+            self.entry.set_hexpand(True)
+            self.entry.set_placeholder_text("Run a command… (Tab completes paths, ↑/↓ history, drop files here)")
+            self.entry.connect("activate", self._on_entry_activate)
+
+            key_ctrl = Gtk.EventControllerKey()
+            key_ctrl.connect("key-pressed", self._on_entry_key_pressed)
+            self.entry.add_controller(key_ctrl)
+
+            # Drag-and-drop file paths onto the entry
+            drop_files = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+            drop_files.connect("drop", self._on_drop_file_list)
+            self.entry.add_controller(drop_files)
+
+            drop_text = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.COPY)
+            drop_text.connect("drop", self._on_drop_text)
+            self.entry.add_controller(drop_text)
+
+            pill_box.append(self.entry)
+
+            self.cancel_btn = Gtk.Button(label="Cancel")
+            self.cancel_btn.add_css_class("cancel-btn")
+            self.cancel_btn.set_visible(False)
+            self.cancel_btn.connect("clicked", self._on_cancel_clicked)
+            pill_box.append(self.cancel_btn)
+
+            self.run_btn = Gtk.Button(label="Run")
+            self.run_btn.add_css_class("run-btn")
+            self.run_btn.connect("clicked", self._on_entry_activate)
+            pill_box.append(self.run_btn)
+
+            input_wrap.append(pill_box)
+            self.append(input_wrap)
+
+            # 5. Live bottom status strip
+            self.status_strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            self.status_strip.add_css_class("status-strip")
+
+            self.status_cwd_lbl = Gtk.Label(label=format_short_cwd(self.cwd))
+            self.status_cwd_lbl.set_xalign(0.0)
+            self.status_cwd_lbl.set_hexpand(True)
+            self.status_cwd_lbl.set_ellipsize(Pango.EllipsizeMode.START)
+            self.status_strip.append(self.status_cwd_lbl)
+
+            self.git_pill = Gtk.Label(label="")
+            self.git_pill.add_css_class("git-pill")
+            self.git_pill.set_visible(False)
+            self.status_strip.append(self.git_pill)
+
+            self.exit_pill = Gtk.Label(label="")
+            self.exit_pill.set_visible(False)
+            self.status_strip.append(self.exit_pill)
+
+            mode_pill = Gtk.Label(label="Command Cards")
+            mode_pill.add_css_class("mode-pill")
+            self.status_strip.append(mode_pill)
+
+            self.append(self.status_strip)
+
+            self._refresh_breadcrumbs()
+            self._refresh_quick_jumps()
+            if self.preview_mode:
+                self._populate_preview_cards()
+            else:
+                self._refresh_git_async()
+
+        def _populate_quick_actions(self) -> None:
+            actions = get_preview_quick_actions() if self.preview_mode else load_quick_actions()
+            while child := self.quick_bar.get_first_child():
+                self.quick_bar.remove(child)
+            if not actions:
+                self.quick_bar.set_visible(False)
+                return
+            self.quick_bar.set_visible(True)
+            title = Gtk.Label(label="Quick Actions:")
+            title.add_css_class("cmd-elapsed")
+            self.quick_bar.append(title)
+            for act in actions:
+                btn = Gtk.Button(label=act.label)
+                btn.add_css_class("quick-action-btn")
+                btn.set_tooltip_text(act.command)
+                btn.connect("clicked", lambda _b, a=act: self._run_quick_action(a))
+                self.quick_bar.append(btn)
+
+        def _toggle_pin(self, command: str) -> bool:
+            pinned = toggle_pinned_action(command)
+            self.window.refresh_quick_actions_all()
+            self.window.show_toast("Pinned to Quick Actions" if pinned else "Removed from Quick Actions")
+            return pinned
+
+        def _run_quick_action(self, action: QuickAction) -> None:
+            if action.mode == "vte" or needs_live_terminal(action.command):
+                self.window.open_live_vte_tab(cwd=self.cwd, initial_command=action.command)
+                self.window.show_toast("Opened in Live Terminal tab")
+            else:
+                self.run_command(action.command)
+
+        def _populate_preview_cards(self) -> None:
+            self.empty_box.set_visible(False)
+            # Show realistic multi-segment breadcrumb in preview mode
+            while child := self.crumb_box.get_first_child():
+                self.crumb_box.remove(child)
+            for idx, (label, path) in enumerate([("Home", os.path.expanduser("~")), ("Stiahnuté", os.path.expanduser("~"))]):
+                if idx > 0:
+                    sep = Gtk.Label(label="›")
+                    sep.add_css_class("crumb-sep")
+                    self.crumb_box.append(sep)
+                btn = Gtk.Button(label=label)
+                btn.add_css_class("crumb-btn")
+                btn.connect("clicked", lambda _b, p=path: self.set_cwd(p))
+                self.crumb_box.append(btn)
+            self.cwd_pill.set_label("~/Stiahnuté $")
+            self.status_cwd_lbl.set_label("~/Stiahnuté")
+            for res in get_preview_cards():
+                card = CommandCardWidget(
+                    command=res.command,
+                    cwd=res.cwd_after,
+                    on_rerun=self.run_command,
+                    on_copy=self._copy_text,
+                    on_pin=self._toggle_pin,
+                    initial_result=res,
+                )
+                self.deck_box.append(card)
+                self.last_exit_code = res.exit_code
+            self._update_exit_pill(1)
+            self.git_pill.set_label("⎇ main")
+            self.git_pill.set_visible(True)
+
+        def _refresh_breadcrumbs(self) -> None:
+            while child := self.crumb_box.get_first_child():
+                self.crumb_box.remove(child)
+            crumbs = format_breadcrumbs(self.cwd)
+            for idx, (label, full_path) in enumerate(crumbs):
+                if idx > 0:
+                    sep = Gtk.Label(label="›")
+                    sep.add_css_class("crumb-sep")
+                    self.crumb_box.append(sep)
+                btn = Gtk.Button(label=label)
+                btn.add_css_class("crumb-btn")
+                btn.set_tooltip_text(full_path)
+                btn.connect("clicked", lambda _b, p=full_path: self.set_cwd(p))
+                self.crumb_box.append(btn)
+
+        def _refresh_quick_jumps(self) -> None:
+            while child := self.jump_box.get_first_child():
+                self.jump_box.remove(child)
+            for label, path in get_quick_jump_folders(preview=self.preview_mode):
+                btn = Gtk.Button(label=label)
+                btn.add_css_class("jump-pill")
+                btn.set_tooltip_text(path)
+                btn.connect("clicked", lambda _b, p=path: self.set_cwd(p))
+                self.jump_box.append(btn)
+
+        def set_cwd(self, new_path: str) -> None:
+            if not os.path.isdir(new_path):
+                self.window.show_toast(f"Folder not found: {new_path}")
+                return
+            if new_path != self.cwd:
+                self.prev_cwd = self.cwd
+                self.cwd = os.path.abspath(new_path)
+            short = format_short_cwd(self.cwd)
+            self.cwd_pill.set_label(short + " $")
+            self.status_cwd_lbl.set_label(short)
+            self._refresh_breadcrumbs()
+            self._refresh_git_async()
+            self.window.update_tab_title(self, f"Cards · {os.path.basename(self.cwd) or '/'}")
+
+        def _refresh_git_async(self) -> None:
+            cwd_snapshot = self.cwd
+
+            def worker() -> None:
+                branch = get_git_branch(cwd_snapshot)
+                GLib.idle_add(self._apply_git_branch, cwd_snapshot, branch)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _apply_git_branch(self, cwd_snapshot: str, branch: str) -> bool:
+            if cwd_snapshot == self.cwd:
+                if branch:
+                    self.git_pill.set_label(f"⎇ {branch}")
+                    self.git_pill.set_visible(True)
+                else:
+                    self.git_pill.set_visible(False)
+            return False
+
+        def _update_exit_pill(self, code: int) -> None:
+            self.exit_pill.remove_css_class("pill-ok")
+            self.exit_pill.remove_css_class("pill-err")
+            if code == 0:
+                self.exit_pill.set_label("✓ 0")
+                self.exit_pill.add_css_class("pill-ok")
+            else:
+                self.exit_pill.set_label(f"✗ {code}")
+                self.exit_pill.add_css_class("pill-err")
+            self.exit_pill.set_visible(True)
+
+        def _copy_text(self, text: str) -> None:
+            clipboard = self.get_clipboard()
+            if clipboard is not None:
+                clipboard.set(text)
+                self.window.show_toast("Copied to clipboard")
+
+        def _on_drop_file_list(self, _target: Gtk.DropTarget, value: Gdk.FileList, _x: float, _y: float) -> bool:
+            files = value.get_files()
+            paths = [shlex.quote(f.get_path()) for f in files if f.get_path()]
+            if not paths:
+                return False
+            self._insert_into_entry(" ".join(paths))
+            return True
+
+        def _on_drop_text(self, _target: Gtk.DropTarget, value: str, _x: float, _y: float) -> bool:
+            text = (value or "").strip()
+            if not text:
+                return False
+            if text.startswith("file://"):
+                text = shlex.quote(text[7:])
+            self._insert_into_entry(text)
+            return True
+
+        def _insert_into_entry(self, snippet: str) -> None:
+            cur = self.entry.get_text()
+            sep = " " if cur and not cur.endswith(" ") else ""
+            new_text = cur + sep + snippet
+            self.entry.set_text(new_text)
+            self.entry.set_position(len(new_text))
+            self.entry.grab_focus()
+
+        def _on_entry_key_pressed(
+            self,
+            _ctrl: Gtk.EventControllerKey,
+            keyval: int,
+            _keycode: int,
+            _state: Gdk.ModifierType,
+        ) -> bool:
+            if keyval == Gdk.KEY_Up:
+                if self.history and self.history_idx > 0:
+                    self.history_idx -= 1
+                    cmd = self.history[self.history_idx]
+                    self.entry.set_text(cmd)
+                    self.entry.set_position(len(cmd))
+                return True
+            if keyval == Gdk.KEY_Down:
+                if self.history and self.history_idx < len(self.history) - 1:
+                    self.history_idx += 1
+                    cmd = self.history[self.history_idx]
+                    self.entry.set_text(cmd)
+                    self.entry.set_position(len(cmd))
+                else:
+                    self.history_idx = len(self.history)
+                    self.entry.set_text("")
+                return True
+            if keyval == Gdk.KEY_Tab:
+                completed = complete_path(self.entry.get_text(), self.cwd)
+                if completed != self.entry.get_text():
+                    self.entry.set_text(completed)
+                    self.entry.set_position(len(completed))
+                return True
+            return False
+
+        def _on_entry_activate(self, _widget: Gtk.Widget) -> None:
+            cmd = self.entry.get_text().strip()
+            if not cmd:
+                return
+            self.entry.set_text("")
+            self.run_command(cmd)
+
+        def _on_cancel_clicked(self, _btn: Gtk.Button) -> None:
+            proc = self.active_proc
+            if proc is not None and proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except OSError:
+                    pass
+
+        def run_command(self, command: str) -> None:
+            cmd = command.strip()
+            if not cmd:
+                return
+            if not self.history or self.history[-1] != cmd:
+                self.history.append(cmd)
+            self.history_idx = len(self.history)
+            append_history(cmd)
+
+            builtin_exit = parse_builtin(cmd)
+            if builtin_exit is not None and builtin_exit[0] == "exit":
+                self.window.close_tab_widget(self)
+                return
+
+            # Smart Interactive Auto-Handoff to Live VTE4 tab
+            if needs_live_terminal(cmd):
+                self.window.open_live_vte_tab(cwd=self.cwd, initial_command=cmd)
+                self.window.show_toast("Opened in Live Terminal tab")
+                return
+
+            builtin = parse_builtin(cmd)
+            if builtin is not None and builtin[0] == "clear":
+                self.clear_cards()
+                self.window.show_toast("Cleared")
+                return
+
+            self.empty_box.set_visible(False)
+            card = CommandCardWidget(
+                command=cmd,
+                cwd=self.cwd,
+                on_rerun=self.run_command,
+                on_copy=self._copy_text,
+                    on_pin=self._toggle_pin,
+            )
+            self.deck_box.append(card)
+            GLib.idle_add(self._scroll_to_bottom)
+
+            self.cancel_btn.set_visible(True)
+            self.run_btn.set_sensitive(False)
+
+            cwd_before = self.cwd
+            prev_before = self.prev_cwd
+
+            def set_proc(p: subprocess.Popen[str]) -> None:
+                self.active_proc = p
+
+            def worker() -> None:
+                result = run_card_command_sync(cmd, cwd_before, prev_before, on_proc=set_proc)
+                write_last_run(
+                    command=result.command,
+                    cwd=result.cwd_after,
+                    exit_code=result.exit_code,
+                    elapsed_s=result.elapsed_s,
+                    output=result.output,
+                )
+                GLib.idle_add(self._on_command_finished, card, result)
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def clear_cards(self) -> None:
+            while child := self.deck_box.get_first_child():
+                self.deck_box.remove(child)
+            self.empty_box.set_visible(True)
+            self.deck_box.append(self.empty_box)
+
+        def card_count(self) -> int:
+            n = 0
+            child = self.deck_box.get_first_child()
+            while child is not None:
+                if isinstance(child, CommandCardWidget):
+                    n += 1
+                child = child.get_next_sibling()
+            return n
+
+        def _on_command_finished(self, card: CommandCardWidget, result: CardRunResult) -> bool:
+            self.active_proc = None
+            self.cancel_btn.set_visible(False)
+            self.run_btn.set_sensitive(True)
+            card.set_result(result)
+            self.last_exit_code = result.exit_code
+            self._update_exit_pill(result.exit_code)
+            if result.cwd_after != self.cwd:
+                self.set_cwd(result.cwd_after)
+            else:
+                self._refresh_git_async()
+            GLib.idle_add(self._scroll_to_bottom)
+            self.entry.grab_focus()
+            return False
+
+        def _scroll_to_bottom(self) -> bool:
+            vadj = self.deck_scroll.get_vadjustment()
+            if vadj is not None:
+                vadj.set_value(max(0.0, vadj.get_upper() - vadj.get_page_size()))
+            return False
+
+    class LiveVteTab(Gtk.Box):
+        """Full native GPU-accelerated VTE4 terminal tab with smart Ctrl+C/V and live themes."""
+
+        def __init__(
+            self,
+            window: BroTermWindow,
+            initial_cwd: str,
+            theme_key: str,
+            initial_command: str | None = None,
+        ) -> None:
+            super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            self.window = window
+            self.cwd = os.path.abspath(initial_cwd if os.path.isdir(initial_cwd) else os.path.expanduser("~"))
+            self._last_context_url: str | None = None
+
+            self.terminal = Vte.Terminal()
+            self.terminal.set_vexpand(True)
+            self.terminal.set_hexpand(True)
+            self.terminal.set_scrollback_lines(10000)
+            self.terminal.set_scroll_on_output(False)
+            self.terminal.set_scroll_on_keystroke(True)
+            self.terminal.set_cursor_blink_mode(Vte.CursorBlinkMode.SYSTEM)
+            self.terminal.set_font(Pango.FontDescription.from_string("JetBrains Mono, DejaVu Sans Mono, Monospace 11"))
+
+            # Clickable URLs via Vte.Regex (PCRE2_MULTILINE = 0x00000400)
+            try:
+                regex = Vte.Regex.new_for_match(VTE_URL_REGEX, -1, 0x00000400)
+                tag = self.terminal.match_add_regex(regex, 0)
+                self.terminal.match_set_cursor_name(tag, "pointer")
+            except Exception:
+                pass
+
+            self.apply_theme(theme_key)
+
+            # Smart Ctrl+C / Ctrl+V and zoom shortcuts
+            key_ctrl = Gtk.EventControllerKey()
+            key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            key_ctrl.connect("key-pressed", self._on_vte_key_pressed)
+            self.terminal.add_controller(key_ctrl)
+
+            # Ctrl+Click to open matched URLs
+            left_click = Gtk.GestureClick()
+            left_click.set_button(1)
+            left_click.connect("pressed", self._on_left_click)
+            self.terminal.add_controller(left_click)
+
+            # Right-click context menu
+            right_click = Gtk.GestureClick()
+            right_click.set_button(3)
+            right_click.connect("pressed", self._on_right_click)
+            self.terminal.add_controller(right_click)
+
+            # Drag-and-drop file paths onto VTE
+            drop_files = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+            drop_files.connect("drop", self._on_drop_file_list)
+            self.terminal.add_controller(drop_files)
+
+            drop_text = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.COPY)
+            drop_text.connect("drop", self._on_drop_text)
+            self.terminal.add_controller(drop_text)
+
+            # Build context menu popover
+            self._build_context_menu()
+
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_vexpand(True)
+            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            scroll.set_child(self.terminal)
+            self.append(scroll)
+
+            # Bottom status strip
+            strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            strip.add_css_class("status-strip")
+            self.status_cwd = Gtk.Label(label=format_short_cwd(self.cwd))
+            self.status_cwd.set_xalign(0.0)
+            self.status_cwd.set_hexpand(True)
+            strip.append(self.status_cwd)
+
+            hint = Gtk.Label(label="Smart Ctrl+C/V · Ctrl+Click links · Ctrl+± Zoom")
+            strip.append(hint)
+
+            mode_pill = Gtk.Label(label="Live VTE4")
+            mode_pill.add_css_class("mode-pill")
+            strip.append(mode_pill)
+            self.append(strip)
+
+            # Spawn user shell
+            shell_path = os.environ.get("SHELL") or "/bin/bash"
+            if not os.path.exists(shell_path):
+                shell_path = "/bin/bash"
+
+            self.terminal.connect("child-exited", self._on_child_exited)
+            self.terminal.spawn_async(
+                Vte.PtyFlags.DEFAULT,
+                self.cwd,
+                [shell_path],
+                None,
+                GLib.SpawnFlags.DEFAULT,
+                None,
+                None,
+                -1,
+                None,
+                None,
+            )
+
+            if initial_command:
+                GLib.timeout_add(160, self._send_initial_command, initial_command)
+
+        def _send_initial_command(self, cmd: str) -> bool:
+            payload = (cmd.rstrip("\n") + "\n").encode("utf-8")
+            self.terminal.feed_child(payload)
+            return False
+
+        def apply_theme(self, theme_key: str) -> None:
+            theme = THEMES.get(theme_key, THEMES["dark"])
+            fg = parse_rgba(theme["vte_fg"])
+            bg = parse_rgba(theme["vte_bg"])
+            cursor = parse_rgba(theme["vte_cursor"])
+            palette = [parse_rgba(c) for c in theme["vte_palette"]]
+            self.terminal.set_colors(fg, bg, palette)
+            self.terminal.set_color_cursor(cursor)
+
+        def _build_context_menu(self) -> None:
+            action_group = Gio.SimpleActionGroup()
+
+            act_copy = Gio.SimpleAction.new("copy", None)
+            act_copy.connect("activate", lambda _a, _p: self._copy_selection())
+            action_group.add_action(act_copy)
+
+            act_paste = Gio.SimpleAction.new("paste", None)
+            act_paste.connect("activate", lambda _a, _p: self.terminal.paste_clipboard())
+            action_group.add_action(act_paste)
+
+            self.act_open_link = Gio.SimpleAction.new("open-link", None)
+            self.act_open_link.connect("activate", self._on_open_context_link)
+            action_group.add_action(self.act_open_link)
+
+            act_clear = Gio.SimpleAction.new("clear", None)
+            act_clear.connect("activate", lambda _a, _p: self.terminal.reset(True, True))
+            action_group.add_action(act_clear)
+
+            self.terminal.insert_action_group("vte", action_group)
+
+            menu = Gio.Menu()
+            menu.append("Copy", "vte.copy")
+            menu.append("Paste", "vte.paste")
+            menu.append("Open Link", "vte.open-link")
+            menu.append("Clear", "vte.clear")
+
+            self.popover = Gtk.PopoverMenu.new_from_model(menu)
+            self.popover.set_parent(self.terminal)
+            self.popover.set_has_arrow(False)
+
+        def _copy_selection(self) -> None:
+            if self.terminal.get_has_selection():
+                self.terminal.copy_clipboard_format(Vte.Format.TEXT)
+                self.terminal.unselect_all()
+                self.window.show_toast("Copied to clipboard")
+
+        def _on_open_context_link(self, _action: Gio.SimpleAction, _param: Any) -> None:
+            if self._last_context_url:
+                open_target_safely(self._last_context_url)
+
+        def _match_url_at(self, x: float, y: float) -> str | None:
+            try:
+                matched, _tag = self.terminal.check_match_at(x, y)
+                if matched:
+                    return str(matched)
+            except Exception:
+                pass
+            return None
+
+        def _on_left_click(self, gesture: Gtk.GestureClick, _n_press: int, x: float, y: float) -> None:
+            state = gesture.get_current_event_state()
+            if state & Gdk.ModifierType.CONTROL_MASK:
+                url = self._match_url_at(x, y)
+                if url:
+                    open_target_safely(url)
+
+        def _on_right_click(self, _gesture: Gtk.GestureClick, _n_press: int, x: float, y: float) -> None:
+            self._last_context_url = self._match_url_at(x, y)
+            self.act_open_link.set_enabled(bool(self._last_context_url))
+            rect = Gdk.Rectangle()
+            rect.x = int(x)
+            rect.y = int(y)
+            rect.width = 1
+            rect.height = 1
+            self.popover.set_pointing_to(rect)
+            self.popover.popup()
+
+        def _on_vte_key_pressed(
+            self,
+            _ctrl: Gtk.EventControllerKey,
+            keyval: int,
+            _keycode: int,
+            state: Gdk.ModifierType,
+        ) -> bool:
+            ctrl_held = bool(state & Gdk.ModifierType.CONTROL_MASK)
+            shift_held = bool(state & Gdk.ModifierType.SHIFT_MASK)
+            if not ctrl_held:
+                return False
+
+            if keyval in (Gdk.KEY_c, Gdk.KEY_C):
+                action = decide_ctrl_c_action(self.terminal.get_has_selection(), shift_held)
+                if action == "copy":
+                    if self.terminal.get_has_selection():
+                        self._copy_selection()
+                    return True
+                return False
+
+            if keyval in (Gdk.KEY_v, Gdk.KEY_V):
+                self.terminal.paste_clipboard()
+                return True
+
+            if keyval in (Gdk.KEY_plus, Gdk.KEY_equal, Gdk.KEY_KP_Add):
+                self.terminal.set_font_scale(min(2.5, self.terminal.get_font_scale() + 0.1))
+                return True
+
+            if keyval in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+                self.terminal.set_font_scale(max(0.6, self.terminal.get_font_scale() - 0.1))
+                return True
+
+            if keyval in (Gdk.KEY_0, Gdk.KEY_KP_0):
+                self.terminal.set_font_scale(1.0)
+                return True
+
+            return False
+
+        def _on_drop_file_list(self, _target: Gtk.DropTarget, value: Gdk.FileList, _x: float, _y: float) -> bool:
+            files = value.get_files()
+            paths = [shlex.quote(f.get_path()) for f in files if f.get_path()]
+            if not paths:
+                return False
+            self.terminal.feed_child((" ".join(paths) + " ").encode("utf-8"))
+            return True
+
+        def _on_drop_text(self, _target: Gtk.DropTarget, value: str, _x: float, _y: float) -> bool:
+            text = (value or "").strip()
+            if not text:
+                return False
+            if text.startswith("file://"):
+                text = shlex.quote(text[7:])
+            self.terminal.feed_child((text + " ").encode("utf-8"))
+            return True
+
+        def _on_child_exited(self, _term: Vte.Terminal, _status: int) -> None:
+            self.window.close_tab_widget(self)
+
+    class BroTermWindow(Adw.ApplicationWindow):
+        """Main BroTerm GTK4 + libadwaita window with Adw.TabView and live Winter themes."""
+
+        def __init__(
+            self,
+            app: Adw.Application,
+            preview_mode: bool = False,
+            theme_key: str = "dark",
+            shot_path: str | None = None,
+        ) -> None:
+            super().__init__(
+                application=app,
+                title=APP_NAME,
+                default_width=980,
+                default_height=720,
+            )
+            self.set_icon_name("broterm")
+            self.preview_mode = preview_mode
+            self.theme_key = theme_key if theme_key in THEMES else "dark"
+            self.shot_path = shot_path
+            self._vte_tabs: list[LiveVteTab] = []
+
+            self.toast_overlay = Adw.ToastOverlay()
+            self.set_content(self.toast_overlay)
+
+            toolbar_view = Adw.ToolbarView()
+            self.toast_overlay.set_child(toolbar_view)
+
+            # HeaderBar
+            header = Adw.HeaderBar()
+            header.set_centering_policy(Adw.CenteringPolicy.STRICT)
+
+            # Left: + Command Cards tab, Live VTE4 tab
+            left_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+
+            add_cards_btn = Gtk.Button()
+            add_cards_btn.set_icon_name("list-add-symbolic")
+            add_cards_btn.add_css_class("header-icon-btn")
+            add_cards_btn.set_tooltip_text("New Command Cards tab (Ctrl+T)")
+            add_cards_btn.connect("clicked", lambda _b: self.open_cards_tab())
+            left_box.append(add_cards_btn)
+
+            add_vte_btn = Gtk.Button()
+            vte_btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            vte_btn_box.append(Gtk.Image.new_from_icon_name("utilities-terminal-symbolic"))
+            vte_btn_box.append(Gtk.Label(label="Live"))
+            add_vte_btn.set_child(vte_btn_box)
+            add_vte_btn.add_css_class("header-icon-btn")
+            add_vte_btn.set_tooltip_text("New Live Terminal tab (Ctrl+Shift+T)")
+            add_vte_btn.connect("clicked", lambda _b: self.open_live_vte_tab())
+            left_box.append(add_vte_btn)
+
+            header.pack_start(left_box)
+
+            # Center brand title
+            brand_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            brand_icon = Gtk.Image.new_from_icon_name("utilities-terminal-symbolic")
+            brand_lbl = Gtk.Label(label=APP_NAME)
+            brand_lbl.add_css_class("brand-title")
+            brand_box.append(brand_icon)
+            brand_box.append(brand_lbl)
+            header.set_title_widget(brand_box)
+
+            # Right: 1-click Theme toggle + compact menu button
+            right_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+
+            self.theme_btn = Gtk.Button()
+            self.theme_btn.add_css_class("header-pill-btn")
+            self.theme_btn.set_tooltip_text("Switch between Dark Winter and Bright Icy Winter")
+            self.theme_btn.connect("clicked", self._on_toggle_theme)
+            self._theme_btn_icon = Gtk.Image()
+            self._theme_btn_lbl = Gtk.Label()
+            tb_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            tb_box.append(self._theme_btn_icon)
+            tb_box.append(self._theme_btn_lbl)
+            self.theme_btn.set_child(tb_box)
+            right_box.append(self.theme_btn)
+
+            menu_model = Gio.Menu()
+            menu_model.append("New Command Cards Tab", "win.new-cards-tab")
+            menu_model.append("New Live Terminal Tab", "win.new-vte-tab")
+            menu_model.append("About BroTerm", "win.about")
+
+            menu_btn = Gtk.MenuButton()
+            menu_btn.set_icon_name("open-menu-symbolic")
+            menu_btn.set_menu_model(menu_model)
+            menu_btn.add_css_class("header-icon-btn")
+            menu_btn.set_tooltip_text("Menu")
+            right_box.append(menu_btn)
+
+            header.pack_end(right_box)
+            toolbar_view.add_top_bar(header)
+
+            # TabView + TabBar
+            self.tab_view = Adw.TabView()
+            self.tab_view.connect("close-page", self._on_close_page)
+
+            self.tab_bar = Adw.TabBar()
+            self.tab_bar.set_view(self.tab_view)
+            self.tab_bar.set_autohide(False)
+            toolbar_view.add_top_bar(self.tab_bar)
+
+            toolbar_view.set_content(self.tab_view)
+
+            # Window actions + keyboard shortcuts
+            self._setup_actions()
+            key_ctrl = Gtk.EventControllerKey()
+            key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            key_ctrl.connect("key-pressed", self._on_window_key_pressed)
+            self.add_controller(key_ctrl)
+
+            # Apply initial theme
+            self.apply_theme(self.theme_key, persist=False)
+
+            # Initial tab(s)
+            home = os.path.expanduser("~")
+            self.open_cards_tab(cwd=home, preview_mode=self.preview_mode)
+            if self.preview_mode:
+                # Also open a background Live VTE4 tab so tab bar shows both modes in preview
+                live_tab = LiveVteTab(self, initial_cwd=home, theme_key=self.theme_key)
+                self._vte_tabs.append(live_tab)
+                live_page = self.tab_view.append(live_tab)
+                live_page.set_title("Live · bash")
+                live_page.set_icon(Gio.ThemedIcon.new("utilities-terminal-symbolic"))
+                # Keep Command Cards tab selected for preview screenshot
+                self.tab_view.set_selected_page(self.tab_view.get_nth_page(0))
+
+            if self.shot_path:
+                GLib.timeout_add(750, self._capture_screenshot_and_quit)
+
+        def _setup_actions(self) -> None:
+            act_cards = Gio.SimpleAction.new("new-cards-tab", None)
+            act_cards.connect("activate", lambda _a, _p: self.open_cards_tab())
+            self.add_action(act_cards)
+
+            act_vte = Gio.SimpleAction.new("new-vte-tab", None)
+            act_vte.connect("activate", lambda _a, _p: self.open_live_vte_tab())
+            self.add_action(act_vte)
+
+            act_about = Gio.SimpleAction.new("about", None)
+            act_about.connect("activate", lambda _a, _p: self.show_about())
+            self.add_action(act_about)
+
+        def _on_window_key_pressed(
+            self,
+            _ctrl: Gtk.EventControllerKey,
+            keyval: int,
+            _keycode: int,
+            state: Gdk.ModifierType,
+        ) -> bool:
+            ctrl_held = bool(state & Gdk.ModifierType.CONTROL_MASK)
+            shift_held = bool(state & Gdk.ModifierType.SHIFT_MASK)
+            if not ctrl_held:
+                return False
+
+            if keyval in (Gdk.KEY_t, Gdk.KEY_T):
+                if shift_held:
+                    self.open_live_vte_tab()
+                else:
+                    self.open_cards_tab()
+                return True
+
+            if keyval in (Gdk.KEY_w, Gdk.KEY_W):
+                page = self.tab_view.get_selected_page()
+                if page is not None:
+                    self.tab_view.close_page(page)
+                return True
+
+            return False
+
+        def current_cwd(self) -> str:
+            page = self.tab_view.get_selected_page()
+            if page is not None:
+                child = page.get_child()
+                if hasattr(child, "cwd"):
+                    return str(child.cwd)
+            return os.path.expanduser("~")
+
+        def open_cards_tab(self, cwd: str | None = None, preview_mode: bool = False) -> CommandCardsTab:
+            target_cwd = cwd or self.current_cwd()
+            tab = CommandCardsTab(self, initial_cwd=target_cwd, preview_mode=preview_mode)
+            page = self.tab_view.append(tab)
+            folder = "Stiahnuté" if preview_mode else (os.path.basename(tab.cwd) or "/")
+            page.set_title(f"Cards · {folder}")
+            page.set_icon(Gio.ThemedIcon.new("view-list-symbolic"))
+            self.tab_view.set_selected_page(page)
+            tab.entry.grab_focus()
+            return tab
+
+        def open_live_vte_tab(self, cwd: str | None = None, initial_command: str | None = None) -> LiveVteTab:
+            target_cwd = cwd or self.current_cwd()
+            tab = LiveVteTab(
+                self,
+                initial_cwd=target_cwd,
+                theme_key=self.theme_key,
+                initial_command=initial_command,
+            )
+            self._vte_tabs.append(tab)
+            page = self.tab_view.append(tab)
+            shell_name = os.path.basename(os.environ.get("SHELL", "/bin/bash"))
+            page.set_title(f"Live · {shell_name}")
+            page.set_icon(Gio.ThemedIcon.new("utilities-terminal-symbolic"))
+            self.tab_view.set_selected_page(page)
+            tab.terminal.grab_focus()
+            return tab
+
+        def refresh_quick_actions_all(self) -> None:
+            for i in range(self.tab_view.get_n_pages()):
+                child = self.tab_view.get_nth_page(i).get_child()
+                if isinstance(child, CommandCardsTab):
+                    child._populate_quick_actions()
+                    for card in self._iter_cards(child):
+                        card.set_pinned(is_pinned(card.command))
+
+        def _iter_cards(self, tab: CommandCardsTab):
+            child = tab.deck_box.get_first_child()
+            while child is not None:
+                if isinstance(child, CommandCardWidget):
+                    yield child
+                child = child.get_next_sibling()
+
+        def update_tab_title(self, widget: Gtk.Widget, title: str) -> None:
+            page = self.tab_view.get_page(widget)
+            if page is not None:
+                page.set_title(title)
+
+        def close_tab_widget(self, widget: Gtk.Widget) -> None:
+            page = self.tab_view.get_page(widget)
+            if page is not None:
+                self.tab_view.close_page(page)
+
+        def _on_close_page(self, tab_view: Adw.TabView, page: Adw.TabPage) -> bool:
+            child = page.get_child()
+            if isinstance(child, LiveVteTab) and child in self._vte_tabs:
+                self._vte_tabs.remove(child)
+            tab_view.close_page_finish(page, True)
+            if tab_view.get_n_pages() == 0:
+                self.close()
+            return True
+
+        def _on_toggle_theme(self, _btn: Gtk.Button) -> None:
+            next_theme = "light" if self.theme_key == "dark" else "dark"
+            self.apply_theme(next_theme, persist=not self.preview_mode)
+            self.show_toast(f"Theme: {THEMES[next_theme]['name']}")
+
+        def apply_theme(self, theme_key: str, persist: bool = True) -> None:
+            key = theme_key if theme_key in THEMES else "dark"
+            self.theme_key = key
+            theme = THEMES[key]
+
+            style_mgr = Adw.StyleManager.get_default()
+            if key == "dark":
+                style_mgr.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+                self.remove_css_class("theme-light")
+                self.add_css_class("theme-dark")
+            else:
+                style_mgr.set_color_scheme(Adw.ColorScheme.FORCE_LIGHT)
+                self.remove_css_class("theme-dark")
+                self.add_css_class("theme-light")
+
+            self._theme_btn_icon.set_from_icon_name(theme["icon"])
+            self._theme_btn_lbl.set_label(theme["short_label"])
+
+            for vte_tab in list(self._vte_tabs):
+                vte_tab.apply_theme(key)
+
+            if persist:
+                save_settings({"theme": key})
+
+        def show_toast(self, message: str, timeout: int = 2) -> None:
+            toast = Adw.Toast.new(message)
+            toast.set_timeout(timeout)
+            self.toast_overlay.add_toast(toast)
+
+        def show_about(self) -> None:
+            if hasattr(Adw, "AboutDialog"):
+                dlg = Adw.AboutDialog(
+                    application_name=APP_NAME,
+                    application_icon="broterm",
+                    version=__version__,
+                    developer_name="Tux Bros",
+                    copyright="© 2026 Tux Bros",
+                    license_type=Gtk.License.MIT_X11,
+                    website="https://github.com/tuxbros/broterm",
+                    comments="Native GTK4 + libadwaita + VTE4 terminal with Command Cards and Live Terminal tabs.",
+                )
+                dlg.present(self)
+            else:
+                dlg = Gtk.AboutDialog(
+                    transient_for=self,
+                    program_name=APP_NAME,
+                    logo_icon_name="broterm",
+                    version=__version__,
+                    authors=["Tux Bros"],
+                    copyright="© 2026 Tux Bros",
+                    license_type=Gtk.License.MIT_X11,
+                    website="https://github.com/tuxbros/broterm",
+                    comments="Native GTK4 + libadwaita + VTE4 terminal with Command Cards and Live Terminal tabs.",
+                )
+                dlg.present()
+
+        def _capture_screenshot_and_quit(self) -> bool:
+            try:
+                paintable = Gtk.WidgetPaintable.new(self)
+                width = max(1, self.get_width())
+                height = max(1, self.get_height())
+                snapshot = Gtk.Snapshot.new()
+                paintable.snapshot(snapshot, float(width), float(height))
+                node = snapshot.to_node()
+                if node is not None:
+                    renderer = Gsk.CairoRenderer.new()
+                    renderer.realize(None)
+                    texture = renderer.render_texture(node, None)
+                    texture.save_to_png(self.shot_path)
+                    renderer.unrealize()
+            except Exception as exc:
+                print(f"Screenshot failed: {exc}", file=sys.stderr)
+            self.close()
+            return False
+
+    app = Adw.Application(
+        application_id=APP_ID,
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def on_startup(_app: Adw.Application) -> None:
+        Gtk.Window.set_default_icon_name("broterm")
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CUSTOM_CSS)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display,
+                provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
+
+    def on_activate(application: Adw.Application) -> None:
+        settings = load_settings()
+        chosen_theme = theme_override if theme_override in THEMES else settings.get("theme", "dark")
+        win = BroTermWindow(
+            application,
+            preview_mode=preview,
+            theme_key=chosen_theme,
+            shot_path=screenshot_path,
+        )
+        win.present()
+
+    app.connect("startup", on_startup)
+    app.connect("activate", on_activate)
+    return app
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="broterm",
+        description="BroTerm — Native GTK4 + libadwaita + VTE4 terminal for Debian and Xfce.",
+    )
+    parser.add_argument("--version", action="version", version=f"BroTerm {__version__}")
+    parser.add_argument(
+        "--preview",
+        action="store_true",
+        help="Launch with realistic sample Command Cards and Quick Actions for previewing.",
+    )
+    parser.add_argument(
+        "--theme",
+        choices=("dark", "light"),
+        default=None,
+        help="Start with Dark Winter (dark) or Bright Icy Winter (light).",
+    )
+    parser.add_argument(
+        "--screenshot",
+        metavar="PATH",
+        default=None,
+        help="Render the window and save a PNG screenshot to PATH, then exit.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    app = create_app(
+        preview=args.preview,
+        theme_override=args.theme,
+        screenshot_path=args.screenshot,
+    )
+    return int(app.run([]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

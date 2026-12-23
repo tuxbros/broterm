@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=BroTerm
+GenericName=Terminal Emulator
+Comment=Native GTK4 + libadwaita + VTE4 terminal with Command Cards and Live Terminal tabs
+Exec=broterm
+Icon=broterm
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;bash;console;vte;command;
+StartupNotify=true
+StartupWMClass=org.tuxbros.BroTerm

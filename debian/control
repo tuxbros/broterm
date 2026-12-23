@@ -1,0 +1,23 @@
+Source: broterm
+Section: utils
+Priority: optional
+Maintainer: Tux Bros <tuxbros@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Homepage: https://github.com/tuxbros/broterm
+Vcs-Browser: https://github.com/tuxbros/broterm
+Vcs-Git: https://github.com/tuxbros/broterm.git
+Rules-Requires-Root: no
+
+Package: broterm
+Architecture: all
+Depends: ${misc:Depends}, python3, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, gir1.2-vte-3.91, xdg-utils
+Description: GTK4, libadwaita, and VTE4 terminal with Command Cards
+ BroTerm is a modern GTK4 + libadwaita + VTE4 terminal emulator designed
+ for Debian and Xfce.
+ .
+ It combines structured Command Cards tabs (with persistent working
+ directory, clickable folder breadcrumbs, quick-jump pills, collapsible
+ output, clickable URLs/paths, and automatic handoff of interactive tools)
+ with full native GPU-accelerated VTE4 Live Terminal tabs featuring smart
+ Ctrl+C/Ctrl+V and live Dark Winter / Bright Icy Winter theme switching.

@@ -1,0 +1,16 @@
+broterm (1.0.1-1) unstable; urgency=medium
+
+  * Fix the Xfce panel icon by setting the default and window icon name
+    and adding StartupWMClass to the desktop file.
+  * Make existing relative file names in Command Card output clickable.
+  * Add exit and clear built-ins in Command Cards tabs.
+  * Add a Pin button on Command Cards to toggle Quick Actions.
+  * Add AppStream metainfo.
+
+ -- Tux Bros <tuxbros@users.noreply.github.com>  Tue, 22 Dec 2026 11:45:00 +0100
+
+broterm (1.0.0-1) unstable; urgency=medium
+
+  * Initial release of BroTerm GTK4 + libadwaita + VTE4 terminal.
+
+ -- Tux Bros <tuxbros@users.noreply.github.com>  Mon, 21 Dec 2026 16:30:00 +0100

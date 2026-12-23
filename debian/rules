@@ -1,0 +1,12 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_install:
+	install -D -m 0755 src/broterm debian/broterm/usr/bin/broterm
+	install -D -m 0644 data/broterm.desktop debian/broterm/usr/share/applications/broterm.desktop
+	install -D -m 0644 data/broterm.svg debian/broterm/usr/share/icons/hicolor/scalable/apps/broterm.svg
+	install -D -m 0644 data/broterm-48.png debian/broterm/usr/share/icons/hicolor/48x48/apps/broterm.png
+	install -D -m 0644 data/broterm-128.png debian/broterm/usr/share/icons/hicolor/128x128/apps/broterm.png
+	install -D -m 0644 data/org.tuxbros.BroTerm.metainfo.xml debian/broterm/usr/share/metainfo/org.tuxbros.BroTerm.metainfo.xml

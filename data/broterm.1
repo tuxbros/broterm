@@ -1,0 +1,44 @@
+.TH BROTERM 1 "December 2026" "BroTerm 1.0.1" "User Commands"
+.SH NAME
+broterm - native GTK4 + libadwaita + VTE4 terminal for Debian and Xfce
+.SH SYNOPSIS
+.B broterm
+[B--previewR] [B--themeR IdarkR|IlightR] [B--versionR]
+.SH DESCRIPTION
+.B BroTerm
+is a sleek GTK4 + libadwaita + VTE4 terminal emulator for Debian and Xfce
+combining interactive Command Cards tabs with full native GPU-accelerated
+Live Terminal (VTE4) tabs.
+.PP
+Command Cards track working directory changes, display clickable folder
+breadcrumbs, collapse long output, linkify URLs and existing local paths,
+and automatically hand off interactive commands (such as sudo, nano, vim,
+htop, and ssh) to a Live VTE4 tab.
+.PP
+Press Ctrl+T for a new Command Cards tab, Ctrl+Shift+T for a new Live
+Terminal tab, and Ctrl+W to close the active tab.
+.SH OPTIONS
+.TP
+.B --preview
+Launch with sample Command Cards and Quick Actions for visual previewing.
+.TP
+.B --theme IdarkR|IlightR
+Start with Dark Winter (IdarkR) or Bright Icy Winter (IlightR).
+.TP
+.B --version
+Show version information and exit.
+.SH FILES
+.TP
+.I ~/.config/broterm/settings.json
+Persisted theme preference.
+.TP
+.I ~/.config/broterm/commands.json
+Optional Quick Actions definitions.
+.TP
+.I ~/.local/share/broterm/last-run.json
+Last non-sensitive Command Card run summary.
+.TP
+.I ~/.local/share/broterm/history
+Command Cards input history.
+.SH AUTHOR
+Tux Bros
